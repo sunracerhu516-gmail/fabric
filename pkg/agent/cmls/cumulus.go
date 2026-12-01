@@ -78,6 +78,7 @@ type ConfigIn struct {
 	Bonds            []*BondConfig
 	ESLAG            bool
 	Subinterfaces    []*SubinterfaceConfig
+	AnycastMAC       string
 	Subnets          []*SubnetConfig
 	SubnetACLs       []*SubnetConfig
 	Restricted       []*SubnetConfig
@@ -341,7 +342,19 @@ type SubnetConfig struct {
 	HostBGP       bool
 }
 
+// anycastMAC is the MAC of the VPC subnet SVIs on all the leaves
+const anycastMAC = "00:00:00:11:11:11"
+
 func buildConfig(agent *agentapi.Agent) (*bytes.Buffer, error) {
+	cfgIn, err := buildConfigIn(agent)
+	if err != nil {
+		return nil, err
+	}
+
+	return renderConfig(fullCfgTmpl, cfgIn)
+}
+
+func buildConfigIn(agent *agentapi.Agent) (*ConfigIn, error) {
 	isSpine := agent.IsSpineLeaf() && agent.Spec.Switch.Role.IsSpine()
 	isLeaf := agent.IsSpineLeaf() && agent.Spec.Switch.Role.IsLeaf()
 
@@ -1678,6 +1691,7 @@ func buildConfig(agent *agentapi.Agent) (*bytes.Buffer, error) {
 		Bonds:            bonds,
 		ESLAG:            eslag,
 		Subinterfaces:    subifs,
+		AnycastMAC:       anycastMAC,
 		Subnets:          subnets,
 		SubnetACLs:       slices.DeleteFunc(slices.Clone(aclSubnets), func(subnet *SubnetConfig) bool { return len(subnet.Deny) == 0 && !subnet.DenySelf }),
 		Restricted:       slices.DeleteFunc(slices.Clone(aclSubnets), func(subnet *SubnetConfig) bool { return subnet.RestrictedACL == "" }),
@@ -1693,7 +1707,7 @@ func buildConfig(agent *agentapi.Agent) (*bytes.Buffer, error) {
 		cfgIn.DHCPServer = controlVIP.Addr().String()
 	}
 
-	return renderConfig(fullCfgTmpl, cfgIn)
+	return &cfgIn, nil
 }
 
 // ZTPConfigIn only has what's needed to reach the switch and to install the agent, which replaces the whole config on
@@ -2306,9 +2320,13 @@ func Enforce(ctx context.Context, _ /* processor */ dozer.Processor, agent *agen
 		return err
 	}
 
-	cfgBuf, err := buildConfig(agent)
+	cfgIn, err := buildConfigIn(agent)
 	if err != nil {
 		return fmt.Errorf("building full config: %w", err)
+	}
+	cfgBuf, err := renderConfig(fullCfgTmpl, cfgIn)
+	if err != nil {
+		return fmt.Errorf("rendering full config: %w", err)
 	}
 
 	if dryRun {
@@ -2340,6 +2358,7 @@ func Enforce(ctx context.Context, _ /* processor */ dozer.Processor, agent *agen
 		}
 	} else if len(bytes.TrimSpace(diff)) == 0 {
 		slog.Debug("Config is already applied")
+		redoPostUps(ctx, cfgIn)
 
 		return nil
 	}
@@ -2353,7 +2372,22 @@ func Enforce(ctx context.Context, _ /* processor */ dozer.Processor, agent *agen
 		return fmt.Errorf("writing applied diff file: %w", err)
 	}
 
+	redoPostUps(ctx, cfgIn)
+
 	return nil
+}
+
+// redoPostUps runs the ifupdown2 snippets' post-up commands again on every enforce, as ifupdown2 only warns when one
+// fails and a later run with no config diff would never repair it; the post-ups stay to have the state before the
+// agent starts. Failures are only logged, as an error would crash-loop the agent on its saved config and block any new
+// one
+func redoPostUps(ctx context.Context, cfg *ConfigIn) {
+	for _, subnet := range cfg.Subnets {
+		if err := run(ctx, "bridge-fdb", "bridge", "fdb", "replace", cfg.AnycastMAC, "dev", "br_default",
+			"vlan", strconv.Itoa(int(subnet.VLAN)), "self", "local"); err != nil {
+			slog.Error("Failed to add the local bridge fdb entry", "subnet", subnet.Name, "err", err)
+		}
+	}
 }
 
 const sudoersPath = "/etc/sudoers.d/hedgehog"
